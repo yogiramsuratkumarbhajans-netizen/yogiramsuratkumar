@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
@@ -19,10 +19,9 @@ import {
     getAllPrayers,
     requestAccountDeletion,
     requestUserDeletion,
-    getAccountStats,
-    fetchAllNamaEntries
+    getAccountStats
 } from '../services/namaService';
-import { databases, Query, DATABASE_ID, COLLECTIONS } from '../appwriteClient';
+import { loadStatsCache, REFRESH_OVERDUE_MS } from '../services/statsCache';
 import ExcelUpload from '../components/ExcelUpload';
 import BookUpload from '../components/BookUpload';
 import {
@@ -70,6 +69,14 @@ const ModeratorDashboardPage = () => {
 
     const [selectedUserIds, setSelectedUserIds] = useState([]);
 
+    // Reports tab data comes from the single stats_cache document (1 read), loaded lazily
+    // the first time the Reports tab is opened. Entries are never read live here.
+    const [reportsLoading, setReportsLoading] = useState(false);
+    const [reportsGeneratedAt, setReportsGeneratedAt] = useState(null);
+    const [reportsStale, setReportsStale] = useState(false);
+    const [cachedEntries, setCachedEntries] = useState([]);
+    const reportsRequested = useRef(false);
+
     const numberToWords = (num) => {
         if (!num || isNaN(num)) return '';
         const n = parseInt(num);
@@ -84,33 +91,50 @@ const ModeratorDashboardPage = () => {
         loadData();
     }, [moderator, navigate]);
 
-    // ── OPTIMIZED: fetch nama_entries once, share with all chart functions ──
+    // Live reads for Users / Prayers / Books / Sankalpas only. nama_entries is NOT read here.
     const loadData = async () => {
         try {
-            // Entries are read ONCE (all pages) and shared with the stats table and every chart.
-            const [accountsData, usersData, prayersData, booksData, allEntries] = await Promise.all([
+            const [accountsData, usersData, prayersData, booksData] = await Promise.all([
                 getAllNamaAccounts(),
                 getAllUsers(),
                 getAllPrayers(),
-                getBooks(),
-                fetchAllNamaEntries()
+                getBooks()
             ]);
-            const statsData = await getAccountStats(allEntries, accountsData);
-
             setAccounts(accountsData);
             setUsers(usersData);
             setPrayers(prayersData);
             setBooks(booksData);
-            setAccountStats(statsData);
-
-            // Pass shared entries to all chart functions — zero extra fetches
-            loadReportStats(allEntries, usersData, accountsData);
         } catch (err) {
             console.error('Error loading data:', err);
         } finally {
             setLoading(false);
         }
     };
+
+    // One stats_cache read, only when the Reports tab is first opened.
+    const loadReports = async () => {
+        setReportsLoading(true);
+        try {
+            const { shared, generatedAt, isStale } = await loadStatsCache();
+            const statsData = await getAccountStats(shared.allEntries, shared.allAccounts);
+            setCachedEntries(shared.allEntries);
+            setReportsGeneratedAt(generatedAt);
+            setReportsStale(isStale);
+            setAccountStats(statsData);
+            loadReportStats(shared.allEntries, shared.allUsers, shared.allAccounts);
+        } catch (err) {
+            console.error('Error loading reports:', err);
+        } finally {
+            setReportsLoading(false);
+        }
+    };
+
+    useEffect(() => {
+        if (activeTab === 'reports' && moderator && !reportsRequested.current) {
+            reportsRequested.current = true;
+            loadReports();
+        }
+    }, [activeTab, moderator]);
 
     // All chart functions now receive shared data — no API calls inside
     const loadReportStats = (allEntries, allUsers, allAccounts = []) => {
@@ -390,12 +414,10 @@ const ModeratorDashboardPage = () => {
 
         for (const account of statsToExport) {
             try {
-                const response = await databases.listDocuments(DATABASE_ID, COLLECTIONS.NAMA_ENTRIES, [
-                    Query.equal('account_id', account.id), Query.orderAsc('entry_date'), Query.limit(2000)
-                ]);
-                if (response.documents?.length > 0) {
+                const accountEntries = cachedEntries.filter(e => e.account_id === account.id);
+                if (accountEntries.length > 0) {
                     const dateMap = {};
-                    response.documents.forEach(e => {
+                    accountEntries.forEach(e => {
                         if (!dateMap[e.entry_date]) dateMap[e.entry_date] = 0;
                         dateMap[e.entry_date] += e.count || 0;
                     });
@@ -761,6 +783,30 @@ const ModeratorDashboardPage = () => {
                                     )}
                                 </div>
                             </div>
+                            {reportsGeneratedAt && (() => {
+                                const overdue = (Date.now() - new Date(reportsGeneratedAt).getTime()) > REFRESH_OVERDUE_MS;
+                                return (
+                                    <div style={{ margin: '0 0 16px', padding: '10px 16px', background: overdue ? '#fdecea' : '#fff8e1', border: `1.5px solid ${overdue ? '#d9534f' : '#FF9933'}`, borderRadius: '8px' }}>
+                                        <div style={{ fontSize: '0.88rem', fontWeight: 700, color: '#8B0000' }}>
+                                            📊 Last refreshed: {new Date(reportsGeneratedAt).toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Kolkata' })} IST · Next refresh: {new Date(new Date(reportsGeneratedAt).getTime() + 12 * 60 * 60 * 1000).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Kolkata' })} IST
+                                        </div>
+                                        <div style={{ fontSize: '0.75rem', marginTop: 4, color: overdue ? '#6b1d1d' : '#5a3800', fontWeight: 500 }}>
+                                            Reports use the cached snapshot (1 read) and update every 12 hours.
+                                        </div>
+                                        {reportsStale && (
+                                            <div style={{ fontSize: '0.75rem', marginTop: 6, color: '#8B0000', fontWeight: 700 }}>
+                                                ⚠️ Live cache is temporarily unreachable — showing the last snapshot saved in this browser, not fresh data.
+                                            </div>
+                                        )}
+                                    </div>
+                                );
+                            })()}
+                            {!reportsGeneratedAt && !reportsLoading && reportsRequested.current && (
+                                <div style={{ margin: '0 0 16px', padding: '10px 16px', background: '#fff3f3', border: '1.5px solid #8B0000', borderRadius: '8px', fontWeight: 700, color: '#8B0000', fontSize: '0.85rem' }}>
+                                    📊 Statistics are temporarily unavailable. Please check back shortly.
+                                </div>
+                            )}
+                            {reportsLoading && <p>Loading reports…</p>}
                             <div className="table-container">
                                 <table className="users-table">
                                     <thead><tr><th>Sankalpa</th><th>Today</th><th>This Week</th><th>This Month</th><th>This Year</th><th>Overall</th></tr></thead>
