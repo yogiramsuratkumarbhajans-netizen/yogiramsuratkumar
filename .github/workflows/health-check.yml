@@ -1,0 +1,22 @@
+name: Daily health check
+
+# Read-only checks of namavruksha.org + Appwrite. A failed run emails the repo owner.
+on:
+  schedule:
+    - cron: '42 3 * * *'   # 03:42 UTC = 09:12 IST, daily
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run health check
+        run: node scripts/health-check.mjs
